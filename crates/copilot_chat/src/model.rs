@@ -74,10 +74,15 @@ pub fn language_model(model: &CopilotChatModel) -> LanguageModel {
             any: supports_tools,
             none: supports_tools,
         },
-        cost_info: LanguageModelCostInfo::RequestCost {
-            cost_per_request: model.multiplier(),
-        }
-        .into(),
+        cost_info: match model.token_cost() {
+            Some(cost) => Some(LanguageModelCostInfo::TokenCost {
+                input_token_cost_per_1m: cost.input_dollars_per_1m,
+                output_token_cost_per_1m: cost.output_dollars_per_1m,
+            }),
+            None => model
+                .multiplier()
+                .map(|cost_per_request| LanguageModelCostInfo::RequestCost { cost_per_request }),
+        },
         max_input_tokens: model.max_prompt_tokens().unwrap_or(model.max_token_count()),
         max_output_tokens: model.max_output_tokens(),
         ..LanguageModel::new(
@@ -108,9 +113,7 @@ pub fn stream_completion(
 
         CompletionIntent::Subagent
         | CompletionIntent::ToolResults
-        | CompletionIntent::ThreadSummarization
-        | CompletionIntent::CreateFile
-        | CompletionIntent::EditFile => false,
+        | CompletionIntent::ThreadSummarization => false,
     });
 
     if model.supports_messages() {
@@ -148,6 +151,8 @@ pub fn stream_completion(
                 } else {
                     AnthropicModelMode::Default
                 },
+                None,
+                false,
                 AnthropicPromptCacheMode::Legacy,
                 &PROVIDER_ID,
             )?;
@@ -621,7 +626,9 @@ impl CopilotResponsesEventMapper {
                     Some(copilot_responses::IncompleteReason::MaxOutputTokens) => {
                         StopReason::MaxTokens
                     }
-                    Some(copilot_responses::IncompleteReason::ContentFilter) => StopReason::Refusal,
+                    Some(copilot_responses::IncompleteReason::ContentFilter) => {
+                        StopReason::Refusal(None)
+                    }
                     _ => self
                         .pending_stop_reason
                         .take()
@@ -911,7 +918,8 @@ fn into_copilot_chat(
                         | MessageContent::RedactedThinking(_)
                         | MessageContent::ToolResult(_)
                         | MessageContent::Image(_)
-                        | MessageContent::Compaction(_) => None,
+                        | MessageContent::Compaction(_)
+                        | MessageContent::ReasoningEffort { .. } => None,
                     }) {
                         buffer.push_str(string);
                     }
@@ -1021,8 +1029,6 @@ fn intent_to_chat_location(intent: Option<CompletionIntent>) -> ChatLocation {
         Some(CompletionIntent::ToolResults) => ChatLocation::Agent,
         Some(CompletionIntent::ThreadSummarization) => ChatLocation::Panel,
         Some(CompletionIntent::ThreadContextSummarization) => ChatLocation::Panel,
-        Some(CompletionIntent::CreateFile) => ChatLocation::Agent,
-        Some(CompletionIntent::EditFile) => ChatLocation::Agent,
         Some(CompletionIntent::InlineAssist) => ChatLocation::Editor,
         Some(CompletionIntent::TerminalInlineAssist) => ChatLocation::Terminal,
         Some(CompletionIntent::GenerateGitCommitMessage) => ChatLocation::Other,
@@ -1693,7 +1699,7 @@ mod tests {
         let mapped = map_events(events);
         assert!(matches!(
             mapped.last().unwrap(),
-            LanguageModelCompletionEvent::Stop(StopReason::Refusal)
+            LanguageModelCompletionEvent::Stop(StopReason::Refusal(None))
         ));
     }
 
